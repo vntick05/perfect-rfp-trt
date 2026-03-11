@@ -74,20 +74,34 @@ async def chat_completions(request: Request) -> Response:
     if not payload.get("stream", False):
         return await _proxy_json("POST", "/v1/chat/completions", request)
 
+    client = httpx.AsyncClient(timeout=None)
+    upstream = await client.send(
+        client.build_request(
+            "POST",
+            f"{TRTLLM_BASE_URL}/v1/chat/completions",
+            content=body,
+            headers=headers,
+        ),
+        stream=True,
+    )
+    if upstream.status_code >= 400:
+        detail = await upstream.aread()
+        await upstream.aclose()
+        await client.aclose()
+        return Response(
+            content=detail,
+            status_code=upstream.status_code,
+            headers=_copy_response_headers(upstream),
+        )
+
     async def stream():
-        async with httpx.AsyncClient(timeout=None) as client:
-            async with client.stream(
-                "POST",
-                f"{TRTLLM_BASE_URL}/v1/chat/completions",
-                content=body,
-                headers=headers,
-            ) as upstream:
-                if upstream.status_code >= 400:
-                    detail = await upstream.aread()
-                    raise HTTPException(upstream.status_code, detail.decode())
-                async for chunk in upstream.aiter_bytes():
-                    if chunk:
-                        yield chunk
+        try:
+            async for chunk in upstream.aiter_bytes():
+                if chunk:
+                    yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
 
     return StreamingResponse(
         stream(),

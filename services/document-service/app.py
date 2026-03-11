@@ -2,17 +2,18 @@ import io
 import json
 import os
 import uuid
-from contextlib import closing
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 import psycopg
+from psycopg_pool import AsyncConnectionPool
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from minio import Minio
 from minio.error import S3Error
-from redis import Redis
+from redis.asyncio import Redis
 
 
 DOCUMENT_SERVICE_PORT = int(os.environ.get("DOCUMENT_SERVICE_PORT", "8081"))
@@ -28,9 +29,12 @@ MINIO_SECRET_KEY = os.environ["MINIO_SECRET_KEY"]
 MINIO_BUCKET_RAW = os.environ.get("MINIO_BUCKET_RAW", "raw")
 MINIO_BUCKET_PARSED = os.environ.get("MINIO_BUCKET_PARSED", "parsed")
 TIKA_BASE_URL = os.environ.get("TIKA_BASE_URL", "http://tika:9998").rstrip("/")
+EXTRACTION_STATUS_EXTRACTED = "extracted"
+EXTRACTION_STATUS_FAILED = "failed"
 
-
-app = FastAPI(title="Perfect RFP Document Service", version="0.1.0")
+db_pool: AsyncConnectionPool | None = None
+redis_client: Redis | None = None
+minio_client: Minio | None = None
 
 
 def postgres_dsn() -> str:
@@ -41,19 +45,24 @@ def postgres_dsn() -> str:
 
 
 def get_minio_client() -> Minio:
-    return Minio(
-        MINIO_ENDPOINT,
-        access_key=MINIO_ACCESS_KEY,
-        secret_key=MINIO_SECRET_KEY,
-        secure=False,
-    )
+    if minio_client is None:
+        raise RuntimeError("MinIO client is not initialized")
+    return minio_client
 
 
 def get_redis_client() -> Redis:
-    return Redis.from_url(REDIS_URL, decode_responses=True)
+    if redis_client is None:
+        raise RuntimeError("Redis client is not initialized")
+    return redis_client
 
 
-def ensure_schema() -> None:
+def get_db_pool() -> AsyncConnectionPool:
+    if db_pool is None:
+        raise RuntimeError("Database pool is not initialized")
+    return db_pool
+
+
+async def ensure_schema() -> None:
     ddl = """
     CREATE TABLE IF NOT EXISTS documents (
       id TEXT PRIMARY KEY,
@@ -69,33 +78,60 @@ def ensure_schema() -> None:
       updated_at TIMESTAMPTZ NOT NULL
     );
     """
-    with closing(psycopg.connect(postgres_dsn())) as conn:
-      with conn.cursor() as cur:
-          cur.execute(ddl)
-      conn.commit()
+    async with get_db_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(ddl)
+        await conn.commit()
 
 
-@app.on_event("startup")
-def startup() -> None:
-    ensure_schema()
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global db_pool, redis_client, minio_client
+
+    db_pool = AsyncConnectionPool(
+        conninfo=postgres_dsn(),
+        open=False,
+        kwargs={"autocommit": False},
+        min_size=1,
+        max_size=5,
+    )
+    await db_pool.open(wait=True)
+    redis_client = Redis.from_url(REDIS_URL, decode_responses=True)
+    minio_client = Minio(
+        MINIO_ENDPOINT,
+        access_key=MINIO_ACCESS_KEY,
+        secret_key=MINIO_SECRET_KEY,
+        secure=False,
+    )
+    await ensure_schema()
+    try:
+        yield
+    finally:
+        if redis_client is not None:
+            await redis_client.aclose()
+        if db_pool is not None:
+            await db_pool.close()
+
+
+app = FastAPI(title="Perfect RFP Document Service", version="0.1.0", lifespan=lifespan)
 
 
 @app.get("/healthz")
-def healthz() -> JSONResponse:
+async def healthz() -> JSONResponse:
     checks: dict[str, str] = {}
 
     try:
-        with closing(psycopg.connect(postgres_dsn())) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-                cur.fetchone()
+        async with get_db_pool().connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("SELECT 1")
+                await cur.fetchone()
         checks["postgres"] = "ok"
     except Exception as exc:
         checks["postgres"] = f"error: {exc}"
 
     try:
         client = get_redis_client()
-        client.ping()
+        await client.ping()
         checks["redis"] = "ok"
     except Exception as exc:
         checks["redis"] = f"error: {exc}"
@@ -131,7 +167,7 @@ async def extract_text_with_tika(filename: str, content: bytes, content_type: st
     return response.text
 
 
-def insert_document(
+async def insert_document(
     document_id: str,
     project_id: str,
     filename: str,
@@ -153,9 +189,9 @@ def insert_document(
       %(extracted_text)s, %(created_at)s, %(updated_at)s
     )
     """
-    with closing(psycopg.connect(postgres_dsn())) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
+    async with get_db_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
                 sql,
                 {
                     "id": document_id,
@@ -165,16 +201,16 @@ def insert_document(
                     "size_bytes": size_bytes,
                     "raw_object_key": raw_object_key,
                     "parsed_object_key": parsed_object_key,
-                    "extraction_status": "extracted",
+                    "extraction_status": EXTRACTION_STATUS_EXTRACTED,
                     "extracted_text": extracted_text,
                     "created_at": now,
                     "updated_at": now,
                 },
             )
-        conn.commit()
+        await conn.commit()
 
 
-def publish_event(document_id: str, project_id: str, raw_object_key: str, parsed_object_key: str) -> None:
+async def publish_event(document_id: str, project_id: str, raw_object_key: str, parsed_object_key: str) -> None:
     payload = {
         "event": "document.extracted",
         "document_id": document_id,
@@ -184,7 +220,7 @@ def publish_event(document_id: str, project_id: str, raw_object_key: str, parsed
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     client = get_redis_client()
-    client.lpush("perfect-rfp:document-events", json.dumps(payload))
+    await client.lpush("perfect-rfp:document-events", json.dumps(payload))
 
 
 @app.post("/v1/documents/upload")
@@ -203,6 +239,7 @@ async def upload_document(
     parsed_object_key = f"{project_id}/{document_id}/text.txt"
 
     minio_client = get_minio_client()
+    parsed_uploaded = False
     try:
         minio_client.put_object(
             MINIO_BUCKET_RAW,
@@ -217,17 +254,20 @@ async def upload_document(
     try:
         extracted_text = await extract_text_with_tika(filename, content, file.content_type)
     except Exception as exc:
+        minio_client.remove_object(MINIO_BUCKET_RAW, raw_object_key)
         raise HTTPException(status_code=502, detail=f"Tika extraction failed: {exc}") from exc
 
+    encoded_text = extracted_text.encode("utf-8")
     try:
         minio_client.put_object(
             MINIO_BUCKET_PARSED,
             parsed_object_key,
-            io.BytesIO(extracted_text.encode("utf-8")),
-            length=len(extracted_text.encode("utf-8")),
+            io.BytesIO(encoded_text),
+            length=len(encoded_text),
             content_type="text/plain; charset=utf-8",
         )
-        insert_document(
+        parsed_uploaded = True
+        await insert_document(
             document_id=document_id,
             project_id=project_id,
             filename=filename,
@@ -237,8 +277,11 @@ async def upload_document(
             parsed_object_key=parsed_object_key,
             extracted_text=extracted_text,
         )
-        publish_event(document_id, project_id, raw_object_key, parsed_object_key)
+        await publish_event(document_id, project_id, raw_object_key, parsed_object_key)
     except Exception as exc:
+        if parsed_uploaded:
+            minio_client.remove_object(MINIO_BUCKET_PARSED, parsed_object_key)
+        minio_client.remove_object(MINIO_BUCKET_RAW, raw_object_key)
         raise HTTPException(status_code=502, detail=f"Document persistence failed: {exc}") from exc
 
     return JSONResponse(
