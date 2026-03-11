@@ -1,0 +1,4 @@
+.env
+open-webui-data/
+__pycache__/
+*.pyc
