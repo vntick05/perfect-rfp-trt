@@ -1,4 +1,135 @@
 services:
+  postgres:
+    image: postgres:16
+    container_name: perfect-rfp-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - gov_rfp_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    container_name: perfect-rfp-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio
+    container_name: perfect-rfp-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY}
+    ports:
+      - "${MINIO_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - gov_rfp_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  minio-init:
+    image: minio/mc
+    container_name: perfect-rfp-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 ${MINIO_ACCESS_KEY} ${MINIO_SECRET_KEY} &&
+      mc mb -p local/${MINIO_BUCKET_RAW} || true &&
+      mc mb -p local/${MINIO_BUCKET_NORMALIZED} || true &&
+      mc mb -p local/${MINIO_BUCKET_PARSED} || true &&
+      mc mb -p local/${MINIO_BUCKET_CHUNKS} || true &&
+      mc mb -p local/${MINIO_BUCKET_OUTPUTS} || true &&
+      mc mb -p local/${MINIO_BUCKET_IMPORTS} || true
+      "
+    restart: "no"
+
+  qdrant:
+    image: qdrant/qdrant
+    container_name: perfect-rfp-qdrant
+    restart: unless-stopped
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+    volumes:
+      - gov_rfp_qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/bin/bash -lc \"printf 'GET /healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >/dev/tcp/127.0.0.1/6333\""]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  tika:
+    image: apache/tika:3.2.3.0
+    container_name: perfect-rfp-tika
+    restart: unless-stopped
+    ports:
+      - "${TIKA_PORT:-9998}:9998"
+    healthcheck:
+      test: ["CMD-SHELL", "java -version >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  document-service:
+    build:
+      context: /home/admin/perfect-rfp-trt/services/document-service
+    container_name: perfect-rfp-document-service
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      tika:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      DOCUMENT_SERVICE_PORT: ${DOCUMENT_SERVICE_PORT:-8081}
+      POSTGRES_HOST: ${DOCUMENT_SERVICE_POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${DOCUMENT_SERVICE_POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_URL: ${DOCUMENT_SERVICE_REDIS_URL:-redis://redis:6379/0}
+      MINIO_ENDPOINT: ${DOCUMENT_SERVICE_MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW}
+      MINIO_BUCKET_PARSED: ${MINIO_BUCKET_PARSED}
+      TIKA_BASE_URL: ${TIKA_BASE_URL:-http://tika:9998}
+    ports:
+      - "${DOCUMENT_SERVICE_PORT:-8081}:8081"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=5)\""]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
   trtllm:
     image: ${DOCKER_IMAGE}
     container_name: perfect-rfp-trtllm
@@ -64,3 +195,14 @@ services:
       ENABLE_OLLAMA_API: ${ENABLE_OLLAMA_API:-False}
     volumes:
       - /home/admin/perfect-rfp-trt/open-webui-data:/app/backend/data
+
+volumes:
+  gov_rfp_postgres_data:
+    external: true
+    name: gov-rfp-platform_gov_rfp_postgres_data
+  gov_rfp_qdrant_data:
+    external: true
+    name: gov-rfp-platform_gov_rfp_qdrant_data
+  gov_rfp_minio_data:
+    external: true
+    name: gov-rfp-platform_gov_rfp_minio_data

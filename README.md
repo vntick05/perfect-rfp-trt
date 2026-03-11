@@ -1,6 +1,12 @@
 # Perfect RFP TRT-LLM Service
 
-This directory contains the minimal single-node TensorRT-LLM service for DGX Spark, a thin API boundary for future callers, and an Open WebUI container wired to that API boundary.
+This directory contains the local Perfect RFP foundation stack:
+
+- TensorRT-LLM inference
+- stable internal LLM API boundary
+- Open WebUI
+- reusable document infrastructure
+- Apache Tika for document extraction
 
 Serving runtime:
 - TensorRT-LLM
@@ -17,6 +23,8 @@ Serving command:
 - `.env.example`: required environment variables
 - `scripts/serve.sh`: startup script that verifies model access and launches `trtllm-serve`
 - `gateway/`: thin HTTP proxy that exposes one stable endpoint for future apps
+- `docs/PLAN.md`: execution plan for the document and agent platform
+- `services/`: scaffolding for the next application services
 - `open-webui-data/`: persistent Open WebUI app data
 
 ## Setup
@@ -49,9 +57,16 @@ docker compose --env-file .env -f compose.yaml down
 ## Validate
 
 ```bash
+docker logs -f perfect-rfp-postgres
+docker logs -f perfect-rfp-redis
+docker logs -f perfect-rfp-minio
+docker logs -f perfect-rfp-qdrant
+docker logs -f perfect-rfp-tika
 docker logs -f perfect-rfp-trtllm
 docker logs -f perfect-rfp-api
 docker logs -f perfect-rfp-open-webui
+curl -sS http://127.0.0.1:9998/tika
+curl -sS http://127.0.0.1:6333/healthz
 curl -sS http://127.0.0.1:8355/health
 curl -sS http://127.0.0.1:8360/health
 curl -sS http://127.0.0.1:8355/v1/models
@@ -81,6 +96,39 @@ It is configured to use the stable API boundary, not the raw TRT-LLM server:
 - Open WebUI -> `http://host.docker.internal:8360/v1`
 - Stable API -> `http://127.0.0.1:8360`
 - TensorRT-LLM -> `http://127.0.0.1:8355`
+
+## Document Infrastructure
+
+Additional services in this stack:
+
+- Postgres: `127.0.0.1:5432`
+- Redis: `127.0.0.1:6379`
+- Qdrant: `127.0.0.1:6333`
+- MinIO S3: `127.0.0.1:9000`
+- MinIO console: `127.0.0.1:9001`
+- Tika: `127.0.0.1:9998`
+- Document service: `127.0.0.1:8081`
+
+## Document Service
+
+The first application service is `document-service`.
+
+Current responsibilities:
+
+- accepts file uploads
+- stores raw files in MinIO
+- extracts text through Apache Tika
+- writes document metadata and extracted text to Postgres
+- emits a Redis event for downstream indexing work
+
+Validation example:
+
+```bash
+curl -sS http://127.0.0.1:8081/healthz
+curl -sS -X POST http://127.0.0.1:8081/v1/documents/upload \
+  -F project_id=demo-project \
+  -F file=@/path/to/file.pdf
+```
 
 ## Notes
 
