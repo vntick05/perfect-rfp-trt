@@ -2,6 +2,7 @@ import io
 import json
 import os
 import re
+import csv
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -10,6 +11,7 @@ import psycopg
 from docling.datamodel.base_models import DocumentStream
 from docling.document_converter import DocumentConverter
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import Response
 from minio import Minio
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
@@ -41,6 +43,32 @@ REQUIREMENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("evaluation", re.compile(r"\b(will evaluate|evaluation factor|evaluation criteria|best value|rated as|pass/fail)\b", re.IGNORECASE)),
     ("security", re.compile(r"\b(clearance|classified|security|SCI|SAP|personnel security)\b", re.IGNORECASE)),
     ("deliverable", re.compile(r"\b(deliverable|CDRL|milestone|schedule|roadmap)\b", re.IGNORECASE)),
+]
+EXPORT_KEYWORD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("shall", re.compile(r"\bshall\b", re.IGNORECASE)),
+    ("must", re.compile(r"\bmust\b", re.IGNORECASE)),
+    ("required", re.compile(r"\b(required|required to|is required to)\b", re.IGNORECASE)),
+    ("submit", re.compile(r"\b(submit|submission|submitted)\b", re.IGNORECASE)),
+    ("provide", re.compile(r"\b(provide|provided|providing)\b", re.IGNORECASE)),
+    ("deliver", re.compile(r"\b(deliver|delivery|deliverable)\b", re.IGNORECASE)),
+    ("maintain", re.compile(r"\bmaintain\b", re.IGNORECASE)),
+    ("comply", re.compile(r"\b(comply|compliance)\b", re.IGNORECASE)),
+    ("will", re.compile(r"\bwill\b", re.IGNORECASE)),
+]
+LINE_SPLIT_PATTERN = re.compile(r"\n+")
+FILENAME_SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
+MARKDOWN_HEADING_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"^#+\s+(.+)$"),
+    re.compile(r"^(\d+(?:\.\d+)*)\s+(.+)$"),
+    re.compile(r"^\*\*(.+?)\*\*$"),
+    re.compile(r"^([A-Z][A-Z0-9 /(),.&:-]{6,120})$"),
+]
+SUBMISSION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("due_date", re.compile(r"\b(due|deadline|no later than|submit(?:ted)? by|proposal submission schedule)\b", re.IGNORECASE)),
+    ("format", re.compile(r"\b(format|electronic|volume|page limit|font|microsoft office|pdf|excel)\b", re.IGNORECASE)),
+    ("attachment", re.compile(r"\b(attach(?:ment)?|annex|appendix|template|form|resume|questionnaire|pricing)\b", re.IGNORECASE)),
+    ("content", re.compile(r"\b(shall submit|must submit|proposal shall|offeror(?:'s)? proposal shall|shall include|required to submit|provide a draft|submit a)\b", re.IGNORECASE)),
+    ("security", re.compile(r"\b(unclassified|classified|clearance|scif|sci)\b", re.IGNORECASE)),
 ]
 
 
@@ -255,6 +283,315 @@ def extract_requirement_records(section: dict[str, str]) -> list[dict[str, str]]
     return requirements
 
 
+def classify_export_keyword(text: str) -> str | None:
+    for label, pattern in EXPORT_KEYWORD_PATTERNS:
+        if pattern.search(text):
+            return label
+    return None
+
+
+def normalize_pws_area(section_path: str, section_heading: str) -> str:
+    if section_path and section_path != "DOCUMENT":
+        return section_path
+    if section_heading and section_heading != "Document Body":
+        return section_heading
+    return "DOCUMENT"
+
+
+def build_sentence_export_rows(
+    *,
+    project_id: str,
+    filename: str,
+    provider: str,
+    source_kind: str,
+    section_path: str,
+    section_heading: str,
+    text: str,
+    content_sha256: str | None,
+) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    pws_area = normalize_pws_area(section_path, section_heading)
+    for sentence in split_requirement_sentences(text):
+        keyword = classify_export_keyword(sentence)
+        if keyword is None:
+            continue
+        rows.append(
+            {
+                "project_id": project_id,
+                "source_document": filename,
+                "pws_area": pws_area,
+                "section_path": section_path,
+                "section_heading": section_heading,
+                "source_kind": source_kind,
+                "requirement_type": classify_requirement(sentence) or "requirement_statement",
+                "trigger_keyword": keyword,
+                "requirement_text": sentence,
+                "content_sha256": content_sha256 or "",
+                "provider": provider,
+            }
+        )
+    return rows
+
+
+def build_table_export_rows(
+    *,
+    project_id: str,
+    filename: str,
+    provider: str,
+    section_path: str,
+    section_heading: str,
+    text: str,
+    content_sha256: str | None,
+) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    pws_area = normalize_pws_area(section_path, section_heading)
+    for raw_line in LINE_SPLIT_PATTERN.split(text):
+        line = normalize_inline_text(raw_line)
+        if not line:
+            continue
+        keyword = classify_export_keyword(line)
+        if keyword is None:
+            continue
+        rows.append(
+            {
+                "project_id": project_id,
+                "source_document": filename,
+                "pws_area": pws_area,
+                "section_path": section_path,
+                "section_heading": section_heading,
+                "source_kind": "table",
+                "requirement_type": classify_requirement(line) or "table_requirement",
+                "trigger_keyword": keyword,
+                "requirement_text": line,
+                "content_sha256": content_sha256 or "",
+                "provider": provider,
+            }
+        )
+    return rows
+
+
+def dedupe_export_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    deduped: list[dict[str, str]] = []
+    seen: set[tuple[str, ...]] = set()
+    for row in rows:
+        key = (
+            row["source_document"],
+            row["pws_area"],
+            row["source_kind"],
+            row["trigger_keyword"],
+            row["requirement_text"],
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(row)
+    deduped.sort(key=lambda row: (row["source_document"], row["pws_area"], row["source_kind"], row["requirement_text"]))
+    return deduped
+
+
+def parse_markdown_heading(line: str) -> str | None:
+    for pattern in MARKDOWN_HEADING_PATTERNS:
+        match = pattern.match(line)
+        if not match:
+            continue
+        if match.lastindex:
+            return " ".join(group for group in match.groups() if group).strip("* ").strip()
+        return line.strip("* ").strip()
+    return None
+
+
+def build_markdown_export_rows(
+    *,
+    project_id: str,
+    filename: str,
+    provider: str,
+    normalized_markdown: str,
+    content_sha256: str | None,
+) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    current_area = "DOCUMENT"
+    pending: list[str] = []
+
+    for raw_line in normalized_markdown.splitlines():
+        line = normalize_inline_text(raw_line)
+        if not line:
+            pending.clear()
+            continue
+
+        heading = parse_markdown_heading(line)
+        if heading:
+            current_area = heading
+            pending.clear()
+            continue
+
+        pending.append(line)
+        buffer = " ".join(pending)
+        parts = re.split(r"(?<=[.!?])\s+", buffer)
+        keep: list[str] = []
+        for part in parts:
+            sentence = part.strip()
+            if not sentence:
+                continue
+            keyword = classify_export_keyword(sentence)
+            if keyword is not None:
+                rows.append(
+                    {
+                        "project_id": project_id,
+                        "source_document": filename,
+                        "pws_area": current_area,
+                        "section_path": current_area,
+                        "section_heading": current_area,
+                        "source_kind": "markdown_sentence",
+                        "requirement_type": classify_requirement(sentence) or "requirement_statement",
+                        "trigger_keyword": keyword,
+                        "requirement_text": sentence,
+                        "content_sha256": content_sha256 or "",
+                        "provider": provider,
+                    }
+                )
+            elif sentence.endswith((".", "!", "?")):
+                continue
+            else:
+                keep.append(sentence)
+        pending = keep[-1:] if keep else []
+
+    return rows
+
+
+def collect_project_requirement_export_rows(project_id: str, filename_pattern: str | None = None) -> list[dict[str, str]]:
+    clauses: list[str] = ["project_id = %(project_id)s"]
+    params: dict[str, Any] = {"project_id": project_id}
+    if filename_pattern:
+        clauses.append("filename ILIKE %(filename_pattern)s")
+        params["filename_pattern"] = filename_pattern
+    where_clause = " AND ".join(clauses)
+
+    sections_sql = f"""
+    SELECT project_id, filename, provider, content_sha256, section_path, section_heading, body_text
+    FROM document_sections
+    WHERE {where_clause}
+    ORDER BY filename, section_index
+    """
+    tables_sql = f"""
+    SELECT project_id, filename, provider, content_sha256, section_path, section_heading, body_text
+    FROM document_tables
+    WHERE {where_clause}
+    ORDER BY filename, table_index
+    """
+    requirements_sql = f"""
+    SELECT project_id, filename, provider, content_sha256, section_path, section_heading, requirement_type, requirement_text
+    FROM document_requirements
+    WHERE {where_clause}
+    ORDER BY filename, section_index, requirement_index
+    """
+    markdown_sql = f"""
+    SELECT project_id, filename, provider, content_sha256, normalized_markdown
+    FROM document_normalizations
+    WHERE {where_clause}
+      AND normalization_status = 'normalized'
+      AND normalized_markdown IS NOT NULL
+    ORDER BY filename, updated_at DESC
+    """
+
+    rows: list[dict[str, str]] = []
+    with psycopg.connect(postgres_dsn(), row_factory=dict_row) as conn:
+        section_records = conn.execute(sections_sql, params).fetchall()
+        table_records = conn.execute(tables_sql, params).fetchall()
+        requirement_records = conn.execute(requirements_sql, params).fetchall()
+        markdown_records = conn.execute(markdown_sql, params).fetchall()
+
+    for record in section_records:
+        rows.extend(
+            build_sentence_export_rows(
+                project_id=record["project_id"],
+                filename=record["filename"],
+                provider=record["provider"],
+                source_kind="section",
+                section_path=record["section_path"],
+                section_heading=record["section_heading"],
+                text=record["body_text"],
+                content_sha256=record["content_sha256"],
+            )
+        )
+
+    for record in table_records:
+        rows.extend(
+            build_table_export_rows(
+                project_id=record["project_id"],
+                filename=record["filename"],
+                provider=record["provider"],
+                section_path=record["section_path"],
+                section_heading=record["section_heading"],
+                text=record["body_text"],
+                content_sha256=record["content_sha256"],
+            )
+        )
+
+    for record in requirement_records:
+        keyword = classify_export_keyword(record["requirement_text"]) or "classified"
+        rows.append(
+            {
+                "project_id": record["project_id"],
+                "source_document": record["filename"],
+                "pws_area": normalize_pws_area(record["section_path"], record["section_heading"]),
+                "section_path": record["section_path"],
+                "section_heading": record["section_heading"],
+                "source_kind": "requirement_record",
+                "requirement_type": record["requirement_type"],
+                "trigger_keyword": keyword,
+                "requirement_text": record["requirement_text"],
+                "content_sha256": record["content_sha256"] or "",
+                "provider": record["provider"],
+            }
+        )
+
+    for record in markdown_records:
+        rows.extend(
+            build_markdown_export_rows(
+                project_id=record["project_id"],
+                filename=record["filename"],
+                provider=record["provider"],
+                normalized_markdown=record["normalized_markdown"],
+                content_sha256=record["content_sha256"],
+            )
+        )
+
+    return dedupe_export_rows(rows)
+
+
+def export_rows_to_csv(rows: list[dict[str, str]]) -> str:
+    output = io.StringIO()
+    writer = csv.DictWriter(
+        output,
+        fieldnames=[
+            "project_id",
+            "source_document",
+            "pws_area",
+            "section_path",
+            "section_heading",
+            "source_kind",
+            "requirement_type",
+            "trigger_keyword",
+            "requirement_text",
+            "provider",
+            "content_sha256",
+        ],
+    )
+    writer.writeheader()
+    writer.writerows(rows)
+    return output.getvalue()
+
+
+class RequirementExportRequest(BaseModel):
+    project_id: str = Field(min_length=1)
+    filename_pattern: str | None = Field(default=None, description="Optional SQL ILIKE pattern, e.g. %PWS%")
+
+
+class SubmissionRequirementRequest(BaseModel):
+    project_id: str = Field(min_length=1)
+    filename_pattern: str | None = Field(default=None, description="Optional SQL ILIKE pattern, e.g. %Section L%")
+
+
 def build_structured_records_from_docling(structured_json: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     structured_document = json.loads(structured_json)
     items = extract_docling_items(structured_document)
@@ -324,6 +661,65 @@ def build_structured_records_from_docling(structured_json: str) -> tuple[list[di
             }
         )
     return sections, tables
+
+
+def classify_submission_category(text: str) -> str | None:
+    for label, pattern in SUBMISSION_PATTERNS:
+        if pattern.search(text):
+            return label
+    return None
+
+
+def collect_submission_requirement_rows(project_id: str, filename_pattern: str | None = None) -> list[dict[str, str]]:
+    export_rows = collect_project_requirement_export_rows(
+        project_id=project_id,
+        filename_pattern=filename_pattern,
+    )
+    filtered: list[dict[str, str]] = []
+    for row in export_rows:
+        text = row["requirement_text"]
+        category = classify_submission_category(text)
+        if row["requirement_type"] == "submission" and category is None:
+            category = "content"
+        if category is None:
+            continue
+        enriched = dict(row)
+        enriched["submission_category"] = category
+        filtered.append(enriched)
+
+    filtered.sort(
+        key=lambda row: (
+            row["source_document"],
+            row["pws_area"],
+            row["submission_category"],
+            row["requirement_text"],
+        )
+    )
+    return filtered
+
+
+def export_submission_rows_to_csv(rows: list[dict[str, str]]) -> str:
+    output = io.StringIO()
+    writer = csv.DictWriter(
+        output,
+        fieldnames=[
+            "project_id",
+            "source_document",
+            "pws_area",
+            "section_path",
+            "section_heading",
+            "submission_category",
+            "source_kind",
+            "requirement_type",
+            "trigger_keyword",
+            "requirement_text",
+            "provider",
+            "content_sha256",
+        ],
+    )
+    writer.writeheader()
+    writer.writerows(rows)
+    return output.getvalue()
 
 
 def ensure_schema() -> None:
@@ -927,3 +1323,77 @@ def project_requirements(project_id: str) -> dict[str, Any]:
 def project_tables(project_id: str) -> dict[str, Any]:
     tables = fetch_project_tables(project_id)
     return {"project_id": project_id, "count": len(tables), "tables": tables}
+
+
+@app.post("/v1/exports/requirements")
+def export_requirements(request: RequirementExportRequest) -> dict[str, Any]:
+    rows = collect_project_requirement_export_rows(
+        project_id=request.project_id,
+        filename_pattern=request.filename_pattern,
+    )
+    return {
+        "project_id": request.project_id,
+        "filename_pattern": request.filename_pattern,
+        "count": len(rows),
+        "requirements": rows,
+    }
+
+
+@app.get("/v1/projects/{project_id}/exports/requirements.csv")
+def export_requirements_csv(project_id: str, filename_pattern: str | None = None) -> Response:
+    rows = collect_project_requirement_export_rows(
+        project_id=project_id,
+        filename_pattern=filename_pattern,
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"No requirement export rows found for project_id={project_id}")
+
+    csv_text = export_rows_to_csv(rows)
+    pattern_suffix = ""
+    if filename_pattern:
+        slug = FILENAME_SLUG_PATTERN.sub("-", filename_pattern.lower()).strip("-")
+        if slug:
+            pattern_suffix = f"-{slug}"
+    filename = f"{project_id}{pattern_suffix}-requirements-export.csv"
+    return Response(
+        content="\ufeff" + csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/v1/analyses/submission-requirements")
+def analyze_submission_requirements(request: SubmissionRequirementRequest) -> dict[str, Any]:
+    rows = collect_submission_requirement_rows(
+        project_id=request.project_id,
+        filename_pattern=request.filename_pattern,
+    )
+    return {
+        "project_id": request.project_id,
+        "filename_pattern": request.filename_pattern,
+        "count": len(rows),
+        "submission_requirements": rows,
+    }
+
+
+@app.get("/v1/projects/{project_id}/analyses/submission-requirements.csv")
+def analyze_submission_requirements_csv(project_id: str, filename_pattern: str | None = None) -> Response:
+    rows = collect_submission_requirement_rows(
+        project_id=project_id,
+        filename_pattern=filename_pattern,
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"No submission requirement rows found for project_id={project_id}")
+
+    csv_text = export_submission_rows_to_csv(rows)
+    pattern_suffix = ""
+    if filename_pattern:
+        slug = FILENAME_SLUG_PATTERN.sub("-", filename_pattern.lower()).strip("-")
+        if slug:
+            pattern_suffix = f"-{slug}"
+    filename = f"{project_id}{pattern_suffix}-submission-requirements.csv"
+    return Response(
+        content="\ufeff" + csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

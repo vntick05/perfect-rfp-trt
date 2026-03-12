@@ -110,6 +110,7 @@ Additional services in this stack:
 - Document service: `127.0.0.1:8081`
 - Normalization service: `127.0.0.1:8091`
 - Retrieval service: `127.0.0.1:8381`
+- Analysis service: `127.0.0.1:8092`
 
 ## Document Service
 
@@ -176,6 +177,8 @@ Artifact review examples:
 curl -sS http://127.0.0.1:8091/v1/projects/starting-test-set/sections
 curl -sS http://127.0.0.1:8091/v1/projects/starting-test-set/requirements
 curl -sS http://127.0.0.1:8091/v1/projects/starting-test-set/tables
+curl -OJ "http://127.0.0.1:8091/v1/projects/starting-test-set/exports/requirements.csv?filename_pattern=%25PWS%25"
+curl -OJ "http://127.0.0.1:8091/v1/projects/starting-test-set/analyses/submission-requirements.csv?filename_pattern=%25Section%20L%25"
 ```
 
 Validation examples:
@@ -203,6 +206,8 @@ Behavior notes:
 - retrieval chunks include `section_path` and `section_heading` so headings stay attached to the text returned to services and agents
 - retrieval also labels chunks with `chunk_kind` and `requirement_type` so agent/tooling can distinguish `section`, `requirement`, and `table` records
 - normalized retrieval records include `normalization_provider`, so downstream services know whether a hit came from Docling-backed structure
+- normalization can now export project-wide requirement statements as JSON or Excel-friendly CSV, with optional filename filtering such as `%PWS%`
+- normalization now also provides a reusable submission-requirements analysis endpoint and CSV export for downstream tools and agents
 - project reindex deletes prior chunk vectors for each reindexed filename before writing fresh chunks
 - `seed/setup` aborts with an error if any file upload fails
 - `seed/setup` now runs folder ingest, project normalization, and only then indexing, aborting if either ingest or normalization reports failures
@@ -222,6 +227,20 @@ Convenience ingest:
 ```bash
 ./scripts/ingest_rfp.sh strata-rfp
 ./scripts/ingest_rfp.sh strata-rfp /opt/perfect-rfp/data/rfps/strata-rfp
+```
+
+## Analysis Service
+
+`analysis-service` generates human-readable RFP package summaries from the normalized and retrieved project evidence.
+
+Example:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8092/v1/analyze/rfp-package \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "project_id": "starting-test-set"
+  }'
 ```
 
 ## Notes

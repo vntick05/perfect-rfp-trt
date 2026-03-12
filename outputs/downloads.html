@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Perfect RFP Downloads</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f5f1e8;
+      --card: #fffdf8;
+      --ink: #1f2933;
+      --accent: #0b6e4f;
+      --border: #d9cfbf;
+    }
+    body {
+      margin: 0;
+      font-family: Georgia, "Times New Roman", serif;
+      background: linear-gradient(180deg, #efe7d8 0%, var(--bg) 100%);
+      color: var(--ink);
+    }
+    main {
+      max-width: 760px;
+      margin: 48px auto;
+      padding: 0 20px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 10px 30px rgba(45, 35, 20, 0.08);
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 32px;
+    }
+    p {
+      line-height: 1.5;
+    }
+    a.download {
+      display: inline-block;
+      margin-top: 12px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: #fff;
+      text-decoration: none;
+      font-weight: 700;
+    }
+    code {
+      background: #f2ecdf;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="card">
+      <h1>PWS Export</h1>
+      <p>Download the Excel-friendly CSV of grouped PWS <code>shall</code> requirements.</p>
+      <a class="download" href="./all_pws_shall_requirements.csv" download>Download CSV</a>
+      <p>File: <code>outputs/all_pws_shall_requirements.csv</code></p>
+      <p>Submission analysis export for Section L.</p>
+      <a class="download" href="./section_l_submission_requirements.csv" download>Download Section L Submission CSV</a>
+      <p>File: <code>outputs/section_l_submission_requirements.csv</code></p>
+    </section>
+  </main>
+</body>
+</html>

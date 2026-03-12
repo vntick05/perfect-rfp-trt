@@ -208,6 +208,35 @@ services:
       timeout: 10s
       retries: 10
 
+  analysis-service:
+    build:
+      context: /home/admin/perfect-rfp-trt/services/analysis-service
+    container_name: perfect-rfp-analysis-service
+    restart: unless-stopped
+    depends_on:
+      retrieval-service:
+        condition: service_healthy
+      normalization-service:
+        condition: service_healthy
+    environment:
+      ANALYSIS_SERVICE_PORT: ${ANALYSIS_SERVICE_PORT:-8092}
+      ANALYSIS_NORMALIZATION_SERVICE_BASE_URL: ${ANALYSIS_NORMALIZATION_SERVICE_BASE_URL:-http://normalization-service:8091}
+      ANALYSIS_RETRIEVAL_SERVICE_BASE_URL: ${ANALYSIS_RETRIEVAL_SERVICE_BASE_URL:-http://retrieval-service:8381}
+      ANALYSIS_LLM_BASE_URL: ${ANALYSIS_LLM_BASE_URL:-http://host.docker.internal:8360/v1}
+      ANALYSIS_LLM_MODEL: ${ANALYSIS_LLM_MODEL:-}
+      ANALYSIS_SUMMARY_TOP_K_PER_QUERY: ${ANALYSIS_SUMMARY_TOP_K_PER_QUERY:-6}
+      ANALYSIS_SUMMARY_MAX_MATCHES: ${ANALYSIS_SUMMARY_MAX_MATCHES:-30}
+      ANALYSIS_SUMMARY_TEMPERATURE: ${ANALYSIS_SUMMARY_TEMPERATURE:-0.2}
+    extra_hosts:
+      - host.docker.internal=host-gateway
+    ports:
+      - "${ANALYSIS_SERVICE_PORT:-8092}:8092"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/healthz', timeout=5)\""]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
   trtllm:
     image: ${DOCKER_IMAGE}
     container_name: perfect-rfp-trtllm
