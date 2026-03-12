@@ -130,6 +130,84 @@ services:
       timeout: 10s
       retries: 10
 
+  normalization-service:
+    build:
+      context: /home/admin/perfect-rfp-trt/services/normalization-service
+    container_name: perfect-rfp-normalization-service
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      document-service:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      NORMALIZATION_SERVICE_PORT: ${NORMALIZATION_SERVICE_PORT:-8091}
+      POSTGRES_HOST: ${DOCUMENT_SERVICE_POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${DOCUMENT_SERVICE_POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      MINIO_ENDPOINT: ${DOCUMENT_SERVICE_MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW}
+      MINIO_BUCKET_NORMALIZED: ${MINIO_BUCKET_NORMALIZED}
+      NORMALIZATION_PROVIDER: ${NORMALIZATION_PROVIDER:-docling}
+    ports:
+      - "${NORMALIZATION_SERVICE_PORT:-8091}:8091"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz', timeout=5)\""]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  retrieval-service:
+    build:
+      context: /home/admin/perfect-rfp-trt/services/retrieval-service
+    container_name: perfect-rfp-retrieval-service
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      document-service:
+        condition: service_healthy
+      normalization-service:
+        condition: service_healthy
+    environment:
+      RETRIEVAL_SERVICE_PORT: ${RETRIEVAL_SERVICE_PORT:-8381}
+      POSTGRES_HOST: ${DOCUMENT_SERVICE_POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${DOCUMENT_SERVICE_POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      QDRANT_URL: ${RETRIEVAL_QDRANT_URL:-http://qdrant:6333}
+      QDRANT_COLLECTION: ${RETRIEVAL_QDRANT_COLLECTION:-perfect_rfp_chunks_structured}
+      DOCUMENT_SERVICE_BASE_URL: ${RETRIEVAL_DOCUMENT_SERVICE_BASE_URL:-http://document-service:8081}
+      NORMALIZATION_SERVICE_BASE_URL: ${RETRIEVAL_NORMALIZATION_SERVICE_BASE_URL:-http://normalization-service:8091}
+      DEFAULT_DATA_ROOT: ${RETRIEVAL_DEFAULT_DATA_ROOT:-/opt/perfect-rfp/data/rfps}
+      EMBEDDING_PROVIDER: ${RETRIEVAL_EMBEDDING_PROVIDER:-fastembed}
+      EMBEDDING_MODEL: ${RETRIEVAL_EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDINGS_BASE_URL: ${RETRIEVAL_EMBEDDINGS_BASE_URL:-}
+      EMBEDDINGS_API_KEY: ${RETRIEVAL_EMBEDDINGS_API_KEY:-}
+      CHUNK_SIZE_WORDS: ${RETRIEVAL_CHUNK_SIZE_WORDS:-220}
+      CHUNK_OVERLAP_WORDS: ${RETRIEVAL_CHUNK_OVERLAP_WORDS:-40}
+      DEFAULT_TOP_K: ${RETRIEVAL_DEFAULT_TOP_K:-5}
+    ports:
+      - "${RETRIEVAL_SERVICE_PORT:-8381}:8381"
+    volumes:
+      - /home/admin/perfect-rfp-trt/data:/opt/perfect-rfp/data:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8381/healthz', timeout=5)\""]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
   trtllm:
     image: ${DOCKER_IMAGE}
     container_name: perfect-rfp-trtllm

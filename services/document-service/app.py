@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import hashlib
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -69,6 +70,7 @@ async def ensure_schema() -> None:
       project_id TEXT NOT NULL,
       filename TEXT NOT NULL,
       content_type TEXT,
+      content_sha256 TEXT,
       size_bytes BIGINT NOT NULL,
       raw_object_key TEXT NOT NULL,
       parsed_object_key TEXT NOT NULL,
@@ -81,6 +83,12 @@ async def ensure_schema() -> None:
     async with get_db_pool().connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(ddl)
+            await cur.execute(
+                """
+                ALTER TABLE documents
+                ADD COLUMN IF NOT EXISTS content_sha256 TEXT;
+                """
+            )
         await conn.commit()
 
 
@@ -172,6 +180,7 @@ async def insert_document(
     project_id: str,
     filename: str,
     content_type: str | None,
+    content_sha256: str,
     size_bytes: int,
     raw_object_key: str,
     parsed_object_key: str,
@@ -180,11 +189,11 @@ async def insert_document(
     now = datetime.now(timezone.utc)
     sql = """
     INSERT INTO documents (
-      id, project_id, filename, content_type, size_bytes,
+      id, project_id, filename, content_type, content_sha256, size_bytes,
       raw_object_key, parsed_object_key, extraction_status,
       extracted_text, created_at, updated_at
     ) VALUES (
-      %(id)s, %(project_id)s, %(filename)s, %(content_type)s, %(size_bytes)s,
+      %(id)s, %(project_id)s, %(filename)s, %(content_type)s, %(content_sha256)s, %(size_bytes)s,
       %(raw_object_key)s, %(parsed_object_key)s, %(extraction_status)s,
       %(extracted_text)s, %(created_at)s, %(updated_at)s
     )
@@ -198,6 +207,7 @@ async def insert_document(
                     "project_id": project_id,
                     "filename": filename,
                     "content_type": content_type,
+                    "content_sha256": content_sha256,
                     "size_bytes": size_bytes,
                     "raw_object_key": raw_object_key,
                     "parsed_object_key": parsed_object_key,
@@ -234,6 +244,7 @@ async def upload_document(
 
     document_id = str(uuid.uuid4())
     filename = file.filename or f"{document_id}.bin"
+    content_sha256 = hashlib.sha256(content).hexdigest()
     suffix = Path(filename).suffix
     raw_object_key = f"{project_id}/{document_id}/original{suffix}"
     parsed_object_key = f"{project_id}/{document_id}/text.txt"
@@ -272,6 +283,7 @@ async def upload_document(
             project_id=project_id,
             filename=filename,
             content_type=file.content_type,
+            content_sha256=content_sha256,
             size_bytes=len(content),
             raw_object_key=raw_object_key,
             parsed_object_key=parsed_object_key,
@@ -289,6 +301,7 @@ async def upload_document(
             "document_id": document_id,
             "project_id": project_id,
             "filename": filename,
+            "content_sha256": content_sha256,
             "raw_object_key": raw_object_key,
             "parsed_object_key": parsed_object_key,
             "extracted_text_chars": len(extracted_text),
